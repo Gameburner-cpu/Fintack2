@@ -1263,20 +1263,12 @@ function populateTransactionCategories(type) {
             addUserMessage(text);
             showTyping();
 
-            /*
-                Persistence is best effort. A failed history write must not
-                stop the user getting an answer.
-            */
-            AIStorage.saveMessage(currentChatId, "user", text).catch(error =>
-                console.warn("[FinTack] Couldn't save user message:", error)
-            );
-
             // 1. Call the new agent API
             const result = await askAgent(text, currentChatId);
 
             hideTyping();
 
-            let storageContent = result.answer || "I'm sorry, I couldn't generate a response.";
+            const storageContent = result.answer || "I'm sorry, I couldn't generate a response.";
 
             // 2. Render the agent's main answer
             addAIMessage(storageContent);
@@ -1288,7 +1280,6 @@ function populateTransactionCategories(type) {
                     <i class="fa-solid fa-wrench"></i> ${footer}
                 </div>`;
                 addAIMessage(footerHtml);
-                storageContent += footerHtml;
             }
 
             // 4. Refresh UI if the agent mutated data (added/deleted transactions/goals)
@@ -1298,11 +1289,6 @@ function populateTransactionCategories(type) {
                 onGoals: () => syncDataAndUpdateUI()
             });
 
-            // 5. Save to chat history
-            AIStorage.saveMessage(currentChatId, "assistant", storageContent)
-                .catch(error =>
-                    console.warn("[FinTack] Couldn't save AI message:", error)
-                );
         } catch (err) {
             hideTyping();
 
