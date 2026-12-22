@@ -1,69 +1,34 @@
 /* ==========================================================================
    backend/routes/agent.js
-
-   Thin proxy between the FinTack frontend and the Python agent service.
+   Authenticated proxy with conversation memory
 ========================================================================== */
 
 const express = require("express");
-const jwt = require("jsonwebtoken");
 const supabase = require("../config/supabase");
 const env = require("../config/env");
+const { requireAuth } = require("../middleware/auth");
 const { encrypt, decryptRow } = require("../utils/crypto");
 
 const router = express.Router();
 
-const AGENT_SERVICE_URL =
-    process.env.AGENT_SERVICE_URL || env.AGENT_SERVICE_URL || "http://localhost:8000";
+const AGENT_SERVICE_URL = (
+    process.env.AGENT_SERVICE_URL ||
+    env.AGENT_SERVICE_URL ||
+    "http://localhost:8000"
+).replace(/\/+$/, "");
 
 const AGENT_SERVICE_TOKEN =
-    process.env.AGENT_SERVICE_TOKEN || env.AGENT_SERVICE_TOKEN || "dev-token-change-me";
+    process.env.AGENT_SERVICE_TOKEN ||
+    env.AGENT_SERVICE_TOKEN;
 
 const REQUEST_TIMEOUT_MS = 90000;
 
 /* =====================================================
-            AUTH - derive user_id from the JWT
-===================================================== */
-
-function getUserIdFromRequest(req) {
-    const header = req.headers.authorization || "";
-
-    if (!header.startsWith("Bearer ")) {
-        return null;
-    }
-
-    const token = header.slice(7);
-
-    const secrets = [
-        env.JWT_SECRET,
-        process.env.JWT_SECRET,
-        "your-jwt-secret",
-        "secret",
-        "dev-secret"
-    ].filter(Boolean);
-
-    for (const secret of secrets) {
-        try {
-            const payload = jwt.verify(token, secret);
-            const userId = payload.id || payload.userId || payload.sub || payload.user_id || payload.user?.id;
-            if (userId) return userId;
-        } catch (err) {}
-    }
-
-    try {
-        const decoded = jwt.decode(token);
-        const userId = decoded?.id || decoded?.userId || decoded?.sub || decoded?.user_id || decoded?.user?.id;
-        if (userId) return userId;
-    } catch (err) {}
-
-    return null;
-}
-
-/* =====================================================
-            CHAT OWNERSHIP
+                 CHAT OWNERSHIP
 ===================================================== */
 
 async function userOwnsChat(chatId, userId) {
-    if (!chatId) return false;
+
     const { data, error } = await supabase
         .from("ai_chats")
         .select("id")
@@ -71,15 +36,16 @@ async function userOwnsChat(chatId, userId) {
         .eq("user_id", userId)
         .maybeSingle();
 
-    return !error && !!data;
+    if (error) throw error;
+
+    return !!data;
 }
 
 /* =====================================================
-            LOAD RECENT CHAT HISTORY
+                 CONVERSATION MEMORY
 ===================================================== */
 
 async function loadHistory(chatId, limit = 10) {
-    if (!chatId) return [];
 
     const { data, error } = await supabase
         .from("ai_messages")
@@ -88,38 +54,72 @@ async function loadHistory(chatId, limit = 10) {
         .order("created_at", { ascending: false })
         .limit(limit);
 
-    if (error || !data) return [];
+    if (error) throw error;
 
-    return data
-        .filter(row => row.role === "user" || row.role === "assistant")
-        .map(row => ({ role: row.role, content: decryptRow(row, ["message"]).message }))
+    return (data || [])
+        .filter(row =>
+            row.role === "user" ||
+            row.role === "assistant"
+        )
+        .map(row => ({
+            role: row.role,
+            message: String(
+                decryptRow(row, ["message"]).message || ""
+            ).trim()
+        }))
+        .filter(row => row.message)
         .reverse();
 }
 
 /* =====================================================
-            SAVE ONE MESSAGE
+                 SAVE CONVERSATION
 ===================================================== */
 
-async function saveMessage(chatId, role, message) {
-    if (!chatId) return;
+async function saveConversation(chatId, message, answer) {
 
-    await supabase
+    const { error } = await supabase
         .from("ai_messages")
-        .insert([{ chat_id: chatId, role, encrypted_payload: encrypt({ message }) }]);
+        .insert([
+            {
+                chat_id: chatId,
+                role: "user",
+                encrypted_payload: encrypt({ message })
+            },
+            {
+                chat_id: chatId,
+                role: "assistant",
+                encrypted_payload: encrypt({
+                    message: answer
+                })
+            }
+        ]);
 
-    await supabase
+    if (error) throw error;
+
+    const { error: updateError } = await supabase
         .from("ai_chats")
-        .update({ updated_at: new Date().toISOString() })
+        .update({
+            updated_at: new Date().toISOString()
+        })
         .eq("id", chatId);
+
+    if (updateError) {
+        console.warn(
+            "[FinTack Agent] Chat timestamp update failed:",
+            updateError.message
+        );
+    }
 }
 
 /* =====================================================
-            POST /api/agent/ask
+                 POST /api/agent/ask
 ===================================================== */
 
-router.post("/ask", async (req, res) => {
+router.post("/ask", requireAuth, async (req, res) => {
+
     const message = String(req.body?.message || "").trim();
-    let chatId = req.body?.chat_id || null;
+    const chatId = req.body?.chat_id || null;
+    const userId = req.user?.id;
 
     if (!message) {
         return res.status(400).json({
@@ -128,102 +128,181 @@ router.post("/ask", async (req, res) => {
         });
     }
 
-    const userId = getUserIdFromRequest(req);
-
     if (!userId) {
         return res.status(401).json({
             success: false,
-            message: "Please log in to use FinTack AI."
+            message: "Please log in again."
         });
     }
 
-    /* --- Graceful Chat Ownership Verification ------------------------ */
-    if (chatId) {
-        const owns = await userOwnsChat(chatId, userId);
-        if (!owns) {
-            console.warn(`[FinTack Agent] Stale or unowned chatId (${chatId}) detected. Resetting to null.`);
-            chatId = null; // Automatically falls back to a fresh session instead of throwing 403
-        }
+    if (!AGENT_SERVICE_TOKEN) {
+        return res.status(503).json({
+            success: false,
+            message: "AI service is not configured."
+        });
     }
-
-    const history = await loadHistory(chatId);
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    const timer = setTimeout(
+        () => controller.abort(),
+        REQUEST_TIMEOUT_MS
+    );
 
     try {
-        const response = await fetch(`${AGENT_SERVICE_URL}/agent/ask`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "X-Service-Token": AGENT_SERVICE_TOKEN,
-                "X-Agent-Service-Token": AGENT_SERVICE_TOKEN
-            },
-            body: JSON.stringify({
-                message,
-                user_id: userId,
-                history
-            }),
-            signal: controller.signal
-        });
+
+        let history = [];
+
+        if (chatId) {
+
+            const owns = await userOwnsChat(chatId, userId);
+
+            if (!owns) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Invalid chat. Please start a new conversation."
+                });
+            }
+
+            history = await loadHistory(chatId);
+        }
+
+        console.log(
+            `[FinTack Agent] Loaded ${history.length} previous messages`
+        );
+
+        const response = await fetch(
+            `${AGENT_SERVICE_URL}/agent/ask`,
+            {
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Service-Token": AGENT_SERVICE_TOKEN,
+                    "X-Agent-Service-Token": AGENT_SERVICE_TOKEN
+                },
+
+                body: JSON.stringify({
+                    message,
+                    user_id: userId,
+                    history
+                }),
+
+                signal: controller.signal
+            }
+        );
 
         const payload = await response.json();
 
         if (!response.ok || !payload.answer) {
-            throw new Error(
-                payload.detail || payload.message || "Agent service error."
-            );
+            throw new Error("Agent service returned an invalid response.");
         }
 
+        let historySaved = false;
+
         if (chatId) {
-            await saveMessage(chatId, "user", message);
-            await saveMessage(chatId, "assistant", payload.answer);
+            try {
+
+                await saveConversation(
+                    chatId,
+                    message,
+                    payload.answer
+                );
+
+                historySaved = true;
+
+                console.log(
+                    "[FinTack Agent] Conversation saved successfully"
+                );
+
+            } catch (storageError) {
+
+                console.error(
+                    "[FinTack Agent] Memory save failed:",
+                    storageError.message
+                );
+
+            }
         }
 
         return res.json({
             success: true,
             answer: payload.answer,
             toolsUsed: payload.tools_used || [],
-            chat_id: chatId
+            chat_id: chatId,
+            history_saved: historySaved
         });
+
     } catch (error) {
-        console.error("[FinTack Agent] Error:", error);
+
+        console.error(
+            "[FinTack Agent] Error:",
+            error.message
+        );
 
         const isTimeout = error.name === "AbortError";
 
         return res.status(isTimeout ? 504 : 500).json({
             success: false,
             message: isTimeout
-                ? "The AI took too long to respond. Please try again."
-                : error.message || "Unable to contact FinTack AI."
+                ? "The AI took too long to respond."
+                : "Unable to process your AI request."
         });
+
     } finally {
+
         clearTimeout(timer);
+
     }
+
 });
 
 /* =====================================================
-            GET /api/agent/health
+                 GET /api/agent/health
 ===================================================== */
 
 router.get("/health", async (req, res) => {
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+
+    const timer = setTimeout(
+        () => controller.abort(),
+        8000
+    );
 
     try {
-        const response = await axios.post('http://localhost:8000/agent/ask', data, {
-    timeout: 60000 // Give the AI 60 seconds to think
-});
+
+        const response = await fetch(
+            `${AGENT_SERVICE_URL}/health`,
+            {
+                signal: controller.signal
+            }
+        );
+
+        if (!response.ok) {
+            throw new Error("Agent unavailable");
+        }
+
         const data = await response.json();
 
-        return res.json({ success: true, agent: data });
+        return res.json({
+            success: true,
+            agent: data
+        });
+
     } catch (error) {
+
         return res.status(503).json({
             success: false,
-            message: "The agent service is not reachable.",
-            url: AGENT_SERVICE_URL
+            message: "The agent service is not reachable."
         });
+
+    } finally {
+
+        clearTimeout(timer);
+
     }
+
 });
 
 module.exports = router;
