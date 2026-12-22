@@ -1,13 +1,8 @@
+
 """
 main.py
-FastAPI wrapper around the agent.
-
-Your Node backend calls POST /agent/ask with the message, the logged-in
-user's id and the recent chat history. This service never trusts a user_id
-that came from the browser - see the note on AGENT_SERVICE_TOKEN below.
-
-Run locally:
-    uvicorn main:app --reload --port 8000
+FastAPI wrapper around the FinTack AI agent.
+Optimized for low-resource hosting using lazy loading.
 """
 
 import hmac
@@ -19,17 +14,27 @@ from pydantic import BaseModel, Field
 
 import config
 import db
-from agent import run_agent
+
+# ==========================================================
+#                     CONFIGURATION
+# ==========================================================
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("fintack-ai")
 
 config.assert_config()
 
-app = FastAPI(title="FinTack AI Agent Service", version="1.0.0")
+app = FastAPI(
+    title="FinTack AI Agent Service",
+    version="1.0.0",
+)
 
-# Only mount CORS if origins were explicitly configured. This service is meant
-# to be called server-to-server by the Node backend, never by a browser.
+logger.info("FinTack AI server initializing...")
+
+# ==========================================================
+#                         CORS
+# ==========================================================
+
 if config.ALLOWED_ORIGINS:
     app.add_middleware(
         CORSMiddleware,
@@ -39,9 +44,8 @@ if config.ALLOWED_ORIGINS:
         allow_headers=["*"],
     )
 
-
 # ==========================================================
-#                      SCHEMAS
+#                        SCHEMAS
 # ==========================================================
 
 class ChatTurn(BaseModel):
@@ -52,17 +56,17 @@ class ChatTurn(BaseModel):
 class AskRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     user_id: str | None = None
-    history: list[ChatTurn] = []
+    history: list[ChatTurn] = Field(default_factory=list)
 
 
 class AskResponse(BaseModel):
     success: bool
     answer: str
-    tools_used: list[str] = []
+    tools_used: list[str] = Field(default_factory=list)
 
 
 # ==========================================================
-#                      ROUTES
+#                     HEALTH CHECK
 # ==========================================================
 
 @app.get("/health")
@@ -74,30 +78,43 @@ def health():
     }
 
 
+# ==========================================================
+#                     AI AGENT ROUTE
+# ==========================================================
+
 @app.post("/agent/ask", response_model=AskResponse)
 async def ask(
     body: AskRequest,
     x_service_token: str = Header(default=""),
 ):
-    """
-    Security note: the caller must present the shared service token, and the
-    user_id must be resolved from the JWT on the Node side. Never expose this
-    endpoint directly to the browser - if you do, anyone can pass any user_id
-    and read someone else's transactions.
-    """
-    # compare_digest avoids leaking the token through timing differences
-    if not hmac.compare_digest(x_service_token, config.AGENT_SERVICE_TOKEN):
-        raise HTTPException(status_code=401, detail="Invalid service token.")
+    # Verify the shared service token.
+    if not hmac.compare_digest(
+        x_service_token,
+        config.AGENT_SERVICE_TOKEN,
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid service token.",
+        )
 
-    # ContextVar is set securely on the current async event loop
+    # Set the current user context.
     db.set_current_user(body.user_id)
 
     try:
-        # Await the agent so the context survives down to the tools!
+        # Lazy loading:
+        # Import the AI agent only when a request arrives.
+        logger.info("Loading AI agent...")
+
+        from agent import run_agent
+
+        logger.info("AI agent loaded. Processing request...")
+
         result = await run_agent(
             body.message.strip(),
             [turn.model_dump() for turn in body.history],
         )
+
+        logger.info("AI request completed successfully.")
 
         return AskResponse(
             success=True,
@@ -106,19 +123,30 @@ async def ask(
         )
 
     except Exception:
-        # Log the real error server-side; never leak table names, PostgREST
-        # messages or tracebacks back through the proxy to the browser.
         logger.exception("Agent failed")
+
         raise HTTPException(
             status_code=500,
-            detail="The AI assistant hit an internal error. Please try again.",
+            detail=(
+                "The AI assistant hit an internal error. "
+                "Please try again."
+            ),
         )
 
     finally:
         db.set_current_user(None)
 
 
+# ==========================================================
+#                     LOCAL SERVER
+# ==========================================================
+
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=config.PORT, reload=True)
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=config.PORT,
+        reload=False,
+    )
