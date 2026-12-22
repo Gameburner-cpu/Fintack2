@@ -1,110 +1,86 @@
 /* ==========================================================================
    aiStorage.js
-   Handles AI Chat Storage API
+   Handles authenticated AI Chat Storage API
 ========================================================================== */
 
 import { API_BASE_URL } from "../core/config.js";
 
 const AI_API = `${API_BASE_URL}/ai`;
 
+async function request(path, method = "GET", body = null) {
+
+    const token = localStorage.getItem("token");
+
+    if (!token) {
+        return {
+            success: false,
+            message: "Please log in again."
+        };
+    }
+
+    try {
+
+        const response = await fetch(`${AI_API}${path}`, {
+            method,
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`
+            },
+            ...(body !== null
+                ? { body: JSON.stringify(body) }
+                : {})
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            console.error("AI Storage Error:", response.status);
+
+            return {
+                success: false,
+                message: data.message || "Chat storage failed."
+            };
+        }
+
+        return data;
+
+    } catch (error) {
+
+        console.error("AI Storage Error:", error);
+
+        return {
+            success: false,
+            message: "Unable to connect to chat storage."
+        };
+
+    }
+
+}
+
 const AIStorage = {
 
     async createChat(userId, title = "New Chat") {
-
-        const response = await fetch(`${AI_API}/chats`, {
-
-            method: "POST",
-
-            headers: {
-                "Content-Type": "application/json"
-            },
-
-            body: JSON.stringify({
-
-                user_id: userId,
-
-                title
-
-            })
-
-        });
-
-        return await response.json();
-
+        return request("/chats", "POST", { title });
     },
 
     async getChats(userId) {
-
-        const response = await fetch(
-
-            `${AI_API}/chats?user_id=${userId}`
-
-        );
-
-        return await response.json();
-
+        return request("/chats");
     },
 
     async getMessages(chatId) {
-
-        const response = await fetch(
-
-            `${AI_API}/chats/${chatId}/messages`
-
-        );
-
-        return await response.json();
-
+        return request(`/chats/${chatId}/messages`);
     },
 
     async saveMessage(chatId, role, message) {
-
-        const response = await fetch(
-
-            `${AI_API}/chats/${chatId}/messages`,
-
-            {
-
-                method: "POST",
-
-                headers: {
-
-                    "Content-Type": "application/json"
-
-                },
-
-                body: JSON.stringify({
-
-                    role,
-
-                    message
-
-                })
-
-            }
-
+        return request(
+            `/chats/${chatId}/messages`,
+            "POST",
+            { role, message }
         );
-
-        return await response.json();
-
     },
 
     async deleteChat(chatId) {
-
-        const response = await fetch(
-
-            `${AI_API}/chats/${chatId}`,
-
-            {
-
-                method: "DELETE"
-
-            }
-
-        );
-
-        return await response.json();
-
+        return request(`/chats/${chatId}`, "DELETE");
     }
 
 };
